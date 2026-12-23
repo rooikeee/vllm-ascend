@@ -1,0 +1,22 @@
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_consumer",
+  "kv_port": 18300,
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+          "host_pool_gib": 64,
+          "transfer_backend": "memfabric"
+        }
+      },
+      {
+        "kv_connector": "ReplayHiSparse",
+        "kv_connector_module_path": "replay_125k",
+        "kv_role": "kv_consumer"
+      }
+    ]
+  }
+}
