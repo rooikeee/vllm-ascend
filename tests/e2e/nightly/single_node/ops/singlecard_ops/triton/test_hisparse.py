@@ -8,8 +8,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch_npu  # noqa: F401
+from vllm.forward_context import override_forward_context
+from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse import prefetch
 from vllm_ascend.hisparse import recycled_invalidate as recycled
 from vllm_ascend.hisparse.cache_ops import (
     HiSparseNPUOps,
@@ -18,7 +21,7 @@ from vllm_ascend.hisparse.cache_ops import (
     scatter_packed_kv,
 )
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 
 requires_950 = pytest.mark.skipif(not is_950(), reason="requires Ascend 950 (A5)")
 
@@ -64,6 +67,73 @@ def test_c8_bytes_reuse_existing_scatter_with_padding_and_page_gaps(capture):
         torch.npu.synchronize()
         if graph is not None:
             graph.reset()
+
+
+@pytest.mark.parametrize("trigger", ["megamoe", "oproj", "prolog", "missed"])
+@pytest.mark.skipif(not vllm_version_is("0.35.0"), reason="requires Core 0.35 swap_in")
+@requires_950
+def test_next_layer_gather_graph_replay(trigger):
+    """Use a real Core follower, copy stream and attention wait with a fixed leader plan."""
+    rows, topk, block, width = 4, 2048, 128, 656
+    host = allocate_mapped_host((block, width), torch.uint8)
+    mapping = host._hisparse_registration
+    host.copy_(torch.arange(block, dtype=torch.uint8)[:, None].expand_as(host))
+    hot = torch.zeros((1, block, width), dtype=torch.uint8, device="npu")
+    source = torch.zeros((rows, topk), dtype=torch.int32, device="npu")
+    destination = torch.arange(rows, dtype=torch.int32, device="npu")[:, None].expand_as(source).contiguous()
+    counts = torch.ones(rows, dtype=torch.int32, device="npu")
+    shared = SimpleNamespace(
+        physical_topk_indices=destination,
+        swap_host_physical_rows=source,
+        swap_device_physical_rows=destination,
+        swap_counts=counts,
+    )
+    runtime = HiSparseRuntime.__new__(HiSparseRuntime)
+    runtime._reset_binding_state()
+    runtime.is_group_leader = False
+    runtime._host_cache = host
+    runtime.cache_ops = HiSparseNPUOps(mapping)
+    runtime.hot = SimpleNamespace(cache=hot, block_size=block, attention_block_stride=block)
+    leader = HiSparseCacheHandle(SimpleNamespace(is_group_leader=True, _swap_step=1, hot=runtime.hot))
+    runtime.index_group = SimpleNamespace(
+        leader=leader.runtime, shared_topk=shared, copy_stream=torch.Stream(device="npu")
+    )
+    follower = HiSparseCacheHandle(runtime)
+    leader.index_group_caches = follower.index_group_caches = [leader, follower]
+    follower.prefetch_decode_group = True
+    observed = torch.empty_like(hot[0, :rows])
+    mode = "megamoe" if trigger == "missed" else trigger
+
+    def forward():
+        with override_forward_context(SimpleNamespace()):
+            runtime.begin_forward()
+            leader.prefetch_decode_group = True
+            prefetch.begin_layer(leader, mode)
+            prefetch.plan_next_layer(leader, 0, rows, mode)
+            if trigger in ("oproj", "megamoe"):
+                prefetch.submit_pending(trigger)
+            prefetch.begin_layer(follower, mode)
+            assert runtime._swap_staged == (trigger != "missed")
+            follower.swap_in(counts, destination, source, block_size=block, num_valid_rows=counts[:1])
+            observed.copy_(hot[0, :rows])
+
+    graph = None
+    try:
+        forward()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            forward()
+        for value in (7, 42):
+            source.fill_(value)
+            hot.zero_()
+            graph.replay()
+            torch.testing.assert_close(observed.cpu(), host[value].expand(rows, width), rtol=0, atol=0)
+    finally:
+        torch.npu.synchronize()
+        if graph is not None:
+            graph.reset()
+        mapping.close()
 
 
 @pytest.mark.parametrize(

@@ -336,6 +336,15 @@ class TestAscendConfig(TestBase):
         self.assertFalse(config.scheduler_config.short_request_first_config.enabled)
         self.assertFalse(config.rl_config.enabled)
 
+    def test_hisparse_prefetch_trigger(self):
+        options = {"sparse_kv_offload_config": SimpleNamespace(enabled=False)}
+        self.assertEqual(AscendConfig(**options).hisparse_prefetch_trigger, "group")
+        for trigger in ("group", "megamoe", "oproj", "prolog"):
+            config = AscendConfig(**options, hisparse_prefetch_trigger=trigger)
+            self.assertEqual(config.hisparse_prefetch_trigger, trigger)
+        with self.assertRaisesRegex(ValueError, "hisparse_prefetch_trigger"):
+            AscendConfig(**options, hisparse_prefetch_trigger="unknown")
+
     def test_npu_op_timeout_seconds_requires_at_least_one(self):
         sparse_kv_offload_config = SimpleNamespace(enabled=False)
         self.assertEqual(

@@ -18,6 +18,7 @@ from tests.ut.kvpp_utils import make_layer_cache_configs
 from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
 
 pytest.importorskip("vllm.v1.hisparse.backend")
+from vllm.forward_context import override_forward_context
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
 from vllm.v1.hisparse import runtime as hisparse_runtime
@@ -45,7 +46,7 @@ from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse import cache_ops as hisparse_ops
-from vllm_ascend.hisparse import host_pool
+from vllm_ascend.hisparse import host_pool, prefetch
 from vllm_ascend.hisparse.backend import AscendHiSparseBackend  # noqa: E402
 from vllm_ascend.hisparse.binding import (
     _bind_indexer_views,
@@ -60,6 +61,61 @@ from vllm_ascend.hisparse.c8 import (
 )
 from vllm_ascend.ops.triton import sfa_indexer_store
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.skipif(not vllm_version_is("0.35.0"), reason="requires Core 0.35 swap_in")
+@pytest.mark.parametrize("trigger", ["megamoe", "oproj", "prolog"])
+def test_hisparse_next_layer_prefetch_order(trigger):
+    caches = []
+    for index in range(3):
+        runtime = NS(is_group_leader=index == 0, _swap_step=1, _swap_staged=False, _stage_this_layer=Mock())
+        cache = hisparse_runtime.HiSparseCacheHandle(runtime)
+        cache.prefetch_decode_group = True
+        cache.index_group_caches = caches
+        caches.append(cache)
+
+    with override_forward_context(NS()):
+        prefetch.begin_layer(caches[0], trigger)
+        assert not caches[0].prefetch_decode_group
+        for index, cache in enumerate(caches):
+            cache.runtime._swap_step += 1
+            prefetch.plan_next_layer(cache, index, 4, trigger)
+            if index == len(caches) - 1:
+                break
+            target = caches[index + 1]
+            target.runtime._stage_this_layer.assert_not_called()
+            with override_forward_context(NS()):
+                prefetch.submit_pending(trigger)
+            target.runtime._stage_this_layer.assert_not_called()
+            prefetch.submit_pending("oproj")
+            if trigger != "oproj":
+                target.runtime._stage_this_layer.assert_not_called()
+            prefetch.submit_pending("megamoe")
+            if trigger == "prolog":
+                target.runtime._stage_this_layer.assert_not_called()
+            prefetch.begin_layer(target, trigger)
+            prefetch.submit_pending(trigger)
+            target.runtime._stage_this_layer.assert_called_once_with(slice(4, 8))
+            assert target.runtime._swap_step == 1
+        caches[0].runtime._stage_this_layer.assert_not_called()
+
+
+@pytest.mark.skipif(not vllm_version_is("0.35.0"), reason="requires Core 0.35 swap_in")
+@pytest.mark.parametrize("eligible,draft", [(False, False), (True, True), (True, False)])
+def test_hisparse_prefetch_skipped_trigger_and_ineligible_batches(eligible, draft):
+    leader = NS(runtime=NS(is_group_leader=True, _swap_step=1), prefetch_decode_group=eligible, draft_layer=draft)
+    runtime = NS(is_group_leader=False, _swap_step=0, _swap_staged=False, _stage_this_layer=Mock())
+    target = NS(runtime=runtime, prefetch_decode_group=eligible, draft_layer=draft)
+    leader.index_group_caches = target.index_group_caches = [leader, target]
+    with override_forward_context(NS()):
+        prefetch.begin_layer(leader, "megamoe")
+        assert leader.prefetch_decode_group == (eligible and draft)
+        prefetch.plan_next_layer(leader, 0, 4, "megamoe")
+        if not eligible or draft:
+            prefetch.submit_pending("megamoe")
+        prefetch.begin_layer(target, "megamoe")
+        prefetch.submit_pending("megamoe")
+        runtime._stage_this_layer.assert_not_called()
 
 
 @pytest.fixture(params=[False, True], ids=["standalone", "profiled"])
