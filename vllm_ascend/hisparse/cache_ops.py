@@ -16,6 +16,7 @@ from vllm.triton_utils import triton
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.host_pool import MappedHostTensor
 from vllm_ascend.ops.triton.hisparse import (
+    gather_compact_c8_rows,
     gather_resident_rows_kernel,
     gather_rows_kernel,
     invalidate_kernel,
@@ -26,6 +27,9 @@ from vllm_ascend.ops.triton.hisparse import (
     scatter_packed_kv_kernel,
 )
 
+_C8_ROW_BYTES = 656
+_C8_TOP_K = 2048
+_C8_GROUPED_ROWS = (4, 8, 16, 32)
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
 # Bound sequential writes per tile on the arch22 decode path.
@@ -341,6 +345,25 @@ class HiSparseNPUOps:
                 raise ValueError("HiSparse attention block stride must cover a physical block")
         if rows == 0 or topk == 0:
             return
+        # A single column group can process several compact query plans
+        # without launching a separate set of AIV programs for every row.
+        if (
+            counts is not None
+            and state is None
+            and attention is None
+            and row_bytes == _C8_ROW_BYTES
+            and topk == _C8_TOP_K
+            and rows in _C8_GROUPED_ROWS
+            and is_950()
+        ):
+            return gather_compact_c8_rows(
+                self.host_mapping.address_of(host_cache),
+                hot_cache.view(torch.uint8),
+                source,
+                destination,
+                counts,
+                host_cache.size(0),
+            )
         # Prefill staging sizes vary with context length. Pass those dimensions
         # as runtime scalars while using constexpr geometry for the other paths.
         is_prefill = counts is None and state is None and attention is None

@@ -66,7 +66,10 @@ def test_c8_bytes_reuse_existing_scatter_with_padding_and_page_gaps(capture):
             graph.reset()
 
 
-@pytest.mark.parametrize("rows,topk,row_bytes", [(1, 17, 656), (4, 2048, 656), (16, 2048, 1152)])
+@pytest.mark.parametrize(
+    "rows,topk,row_bytes",
+    [(1, 17, 656), (3, 2048, 656), (4, 2048, 656), (8, 2048, 656), (16, 2048, 656), (32, 2048, 656), (16, 2048, 1152)],
+)
 @pytest.mark.parametrize("capture", [False, True])
 @requires_950
 def test_compact_refill_tiles_current_counts_and_preserves_page_gaps(rows, topk, row_bytes, capture):
@@ -74,7 +77,8 @@ def test_compact_refill_tiles_current_counts_and_preserves_page_gaps(rows, topk,
     blocks = (rows * topk + block - 1) // block + 1
     host = allocate_mapped_host((blocks * block, row_bytes), torch.uint8)
     mapping = host._hisparse_registration
-    host.copy_((torch.arange(host.shape[0], dtype=torch.int32) % 251).to(torch.uint8)[:, None].expand_as(host))
+    row_ids = (torch.arange(host.shape[0], dtype=torch.int32) % 251).to(torch.uint8)
+    host.copy_(row_ids[:, None] + torch.arange(row_bytes, dtype=torch.int32).to(torch.uint8))
     backing = torch.full((blocks, 2, block, row_bytes), 203, dtype=torch.uint8, device="npu")
     hot = backing[:, 1]
     ops = HiSparseNPUOps(mapping)

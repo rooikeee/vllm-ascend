@@ -65,6 +65,14 @@ request tensors or outputs.
 
 ### `gather_rows_kernel`
 
+On Ascend 950, `gather_compact_c8_rows` handles compact plans with 4, 8, 16 or
+32 queries, 2048 entries per query and 656 bytes per KV row when both `state`
+and `attention` are absent. One group of 128 programs iterates over the queries.
+Each program copies every 128th valid entry from the mapped Host buffer into
+`hot` in place, preserving the padding between blocks. The wrapper takes
+`host_address`, a byte view of `hot`, `source`, `destination`, `counts` and the
+Host row capacity. Other layouts use the general kernel.
+
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `host_address` | Input | Device-accessible base address of registered Host KV | Mapped pointer to UINT8 | Contiguous `[host_rows, row_bytes]` byte view |

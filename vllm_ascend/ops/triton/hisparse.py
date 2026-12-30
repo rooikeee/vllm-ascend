@@ -15,6 +15,8 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
+_C8_COLUMNS = 128
+_C8_GROUPS = 1
 _INVALID_INDEX = tl.constexpr(-1)
 # Hot table entries hold nonnegative signed int32 Host slots.
 _HOST_SLOT_BITS = tl.constexpr(torch.iinfo(torch.int32).bits - 1)
@@ -104,6 +106,74 @@ def scatter_min_representatives(
             raise ValueError("HiSparse representative output must be nonempty for nonempty input")
         _TRITON_SCATTER_MIN_REPRESENTATIVES(index, source, representatives, num_rows, _PREFILL_REPRESENTATIVE_TILE)
     return representatives
+
+
+@triton.jit
+def _gather_compact_groups(
+    host_address,
+    hot,
+    source,
+    destination,
+    counts,
+    HOST_ROWS: tl.constexpr,
+    HOT_ROWS: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
+    HOT_BLOCK: tl.constexpr,
+    HOT_STRIDE_BYTES: tl.constexpr,
+    TOP_K: tl.constexpr,
+    ROWS: tl.constexpr,
+    GROUPS: tl.constexpr,
+    COLUMNS: tl.constexpr,
+    TILE_BYTES: tl.constexpr,
+):
+    host = host_address.to(tl.pointer_type(tl.uint8))
+    offsets = tl.arange(0, TILE_BYTES)
+    column = tl.program_id(0)
+    for row in range(tl.program_id(1), ROWS, GROUPS):
+        limit = tl.minimum(TOP_K, tl.maximum(tl.load(counts + row), 0))
+        for col in range(column, limit, COLUMNS):
+            index = row * TOP_K + col
+            src = tl.load(source + index)
+            dst = tl.load(destination + index)
+            if (src >= 0) & (dst >= 0) & (dst < HOT_ROWS):
+                start = dst.to(tl.int64) // HOT_BLOCK * HOT_STRIDE_BYTES + dst % HOT_BLOCK * ROW_BYTES
+                payload = tl.load(
+                    host + src.to(tl.int64) * ROW_BYTES + offsets,
+                    mask=(src < HOST_ROWS) & (offsets < ROW_BYTES),
+                    other=0,
+                )
+                tl.store(hot + start + offsets, payload, mask=offsets < ROW_BYTES)
+
+
+def gather_compact_c8_rows(
+    host_address: int,
+    hot: torch.Tensor,
+    source: torch.Tensor,
+    destination: torch.Tensor,
+    counts: torch.Tensor,
+    host_rows: int,
+) -> None:
+    """Refill packed C8 rows in place from a registered Host address and a compact miss plan."""
+    rows, topk = source.shape
+    blocks, block_size, row_bytes = hot.shape
+    _gather_compact_groups[(_C8_COLUMNS, _C8_GROUPS)](
+        host_address,
+        hot,
+        source,
+        destination,
+        counts,
+        HOST_ROWS=host_rows,
+        HOT_ROWS=blocks * block_size,
+        ROW_BYTES=row_bytes,
+        HOT_BLOCK=block_size,
+        HOT_STRIDE_BYTES=hot.stride(0),
+        TOP_K=topk,
+        ROWS=rows,
+        GROUPS=_C8_GROUPS,
+        COLUMNS=_C8_COLUMNS,
+        TILE_BYTES=triton.next_power_of_2(row_bytes),
+        multibuffer=False,
+    )
 
 
 @triton.jit(do_not_specialize=["prefill_hot_rows", "prefill_plan_width"])
