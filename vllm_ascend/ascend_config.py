@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
+CANN_MEGAMOE_MAX_EP_SIZE = 64
 _MEGA_MOE_SUPPORTED = None
 
 
@@ -685,8 +686,9 @@ class AscendConfig:
     former ``vllm_config`` field).
 
     Example: pass this dict via ``--additional-config '<json>'``. All keys
-    are optional; the values below show every supported key with its default
-    value (see the mutex/validation notes below before copying).
+    are optional. For compatible HiSparse EP deployments, omitting
+    ``enable_fused_mc2`` selects CANN MegaMoE (mode 2). The example below
+    shows the general defaults.
 
     ``quantized_all_reduce_config.quant_dtype`` is omitted below because its
     default depends on the hardware: ``mxfp8`` on A5 and ``int8`` on A2.
@@ -701,7 +703,7 @@ class AscendConfig:
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
-            "hisparse_prefetch_trigger": "group",
+            "hisparse_prefetch_trigger": "oproj_prolog",
             "enable_force_eplb": false,
             "force_eplb_peak_to_mean": 1.0,
             "enable_pcp_o_proj_weight_sharding": true,
@@ -839,7 +841,7 @@ class AscendConfig:
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
-    hisparse_prefetch_trigger: Literal["group", "megamoe", "oproj", "prolog", "oproj_prolog"] = "group"
+    hisparse_prefetch_trigger: Literal["group", "megamoe", "oproj", "prolog", "oproj_prolog"] = "oproj_prolog"
     enable_force_eplb: bool = False
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
     enable_pcp_o_proj_weight_sharding: bool = True
@@ -872,6 +874,7 @@ class AscendConfig:
     mc2_comm_alg: Literal["", "fullmesh", "hierarchy", "fullmesh_v2"] = ""
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
+    # The factory selects mode 2 for compatible HiSparse EP deployments unless explicitly overridden.
     enable_fused_mc2: int = 0
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
@@ -2248,6 +2251,28 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
 
 
+def _default_to_hisparse_megamoe(vllm_config: VllmConfig) -> bool:
+    """Select CANN MegaMoE only when the HiSparse deployment can use it."""
+    attention = getattr(vllm_config, "attention_config", None)
+    if getattr(attention, "hisparse_config", None) is None:
+        return False
+    if not getattr(getattr(vllm_config, "model_config", None), "is_moe", False):
+        return False
+    parallel = vllm_config.parallel_config
+    options = vllm_config.additional_config or {}
+    return (
+        parallel.enable_expert_parallel
+        and 1 < parallel.world_size_across_dp // parallel.pipeline_parallel_size <= CANN_MEGAMOE_MAX_EP_SIZE
+        and getattr(vllm_config, "lora_config", None) is None
+        and options.get("mc2_comm_alg") != "hierarchy"
+        and options.get("fp8_mode") != "native"
+        and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE)
+        # Mode 2 would otherwise select dispatch_ffn_combine when CANN is absent.
+        and importlib.util.find_spec("cann_ops_transformer") is not None
+        and AscendConfig._is_megamoe_supported_by_config(vllm_config)
+    )
+
+
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
     offload_options = additional_config.get("expert_offload_config")
@@ -2387,6 +2412,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
 
     if is_deepgemm_mega_moe_requested(vllm_config):
         kwargs["enable_fused_mc2"] = 3
+    elif "enable_fused_mc2" not in kwargs and _default_to_hisparse_megamoe(vllm_config):
+        kwargs["enable_fused_mc2"] = 2
 
     new_config = AscendConfig(  # type: ignore[call-arg]
         scheduler_config=sched,

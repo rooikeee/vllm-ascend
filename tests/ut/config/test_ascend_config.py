@@ -338,12 +338,50 @@ class TestAscendConfig(TestBase):
 
     def test_hisparse_prefetch_trigger(self):
         options = {"sparse_kv_offload_config": SimpleNamespace(enabled=False)}
-        self.assertEqual(AscendConfig(**options).hisparse_prefetch_trigger, "group")
+        self.assertEqual(AscendConfig(**options).hisparse_prefetch_trigger, "oproj_prolog")
         for trigger in ("group", "megamoe", "oproj", "prolog", "oproj_prolog"):
             config = AscendConfig(**options, hisparse_prefetch_trigger=trigger)
             self.assertEqual(config.hisparse_prefetch_trigger, trigger)
         with self.assertRaisesRegex(ValueError, "hisparse_prefetch_trigger"):
             AscendConfig(**options, hisparse_prefetch_trigger="unknown")
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A5)
+    )
+    def test_hisparse_megamoe_defaults_and_overrides(self, _profile, _platform):
+        for hisparse, ep_size, cann, options, expected in (
+            (True, 8, True, {}, ("oproj_prolog", 1, True)),
+            (True, 8, True, {"hisparse_prefetch_trigger": "group"}, ("group", 1, True)),
+            (True, 8, True, {"enable_fused_mc2": 0}, ("oproj_prolog", 0, False)),
+            (True, 8, True, {"enable_fused_mc2": 1}, ("oproj_prolog", 1, False)),
+            (True, 8, True, {"fp8_mode": "native"}, ("oproj_prolog", 0, False)),
+            (True, 8, False, {}, ("oproj_prolog", 0, False)),
+            (True, 1, True, {}, ("oproj_prolog", 0, False)),
+            (True, 128, True, {}, ("oproj_prolog", 0, False)),
+            (False, 8, True, {}, ("oproj_prolog", 0, False)),
+        ):
+            with self.subTest(hisparse=hisparse, ep_size=ep_size, cann=cann, options=options):
+                vc = VllmConfig()
+                vc.attention_config.hisparse_config = SimpleNamespace() if hisparse else None
+                vc.parallel_config.enable_expert_parallel = True
+                vc.parallel_config.data_parallel_size = ep_size
+                vc.model_config.is_moe = True
+                vc.model_config.hf_text_config = SimpleNamespace(hidden_size=6144, moe_intermediate_size=2048)
+                vc.model_config.get_num_experts = lambda: 256
+                vc.additional_config = options.copy()
+                with patch(
+                    "vllm_ascend.ascend_config.importlib.util.find_spec",
+                    side_effect=lambda name, *args, available=cann: (object() if available else None)
+                    if name == "cann_ops_transformer"
+                    else real_find_spec(name, *args),
+                ):
+                    config = init_ascend_config(vc)
+                actual = (config.hisparse_prefetch_trigger, config.enable_fused_mc2, is_mega_moe_supported())
+                self.assertEqual(actual, expected)
+                self.assertFalse(config.megamoe_shared_expert_fusion)
+                self.assertEqual(vc.additional_config, options)
 
     def test_npu_op_timeout_seconds_requires_at_least_one(self):
         sparse_kv_offload_config = SimpleNamespace(enabled=False)
