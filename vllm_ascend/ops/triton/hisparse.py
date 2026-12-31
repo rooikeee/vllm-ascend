@@ -15,8 +15,11 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
-_C8_COLUMNS = 128
-_C8_GROUPS = 1
+_C8_SINGLE_GROUP_COLUMNS = 128
+_C8_SPLIT_COLUMNS = 32
+_C8_SPLIT_GROUPS = 2
+_C8_SPLIT_ROWS = (8, 16, 32)
+_PROLOG_DIVISOR = tl.constexpr(4)
 _INVALID_INDEX = tl.constexpr(-1)
 # Hot table entries hold nonnegative signed int32 Host slots.
 _HOST_SLOT_BITS = tl.constexpr(torch.iinfo(torch.int32).bits - 1)
@@ -125,13 +128,26 @@ def _gather_compact_groups(
     GROUPS: tl.constexpr,
     COLUMNS: tl.constexpr,
     TILE_BYTES: tl.constexpr,
+    SPLIT: tl.constexpr,
+    TAIL: tl.constexpr,
 ):
     host = host_address.to(tl.pointer_type(tl.uint8))
     offsets = tl.arange(0, TILE_BYTES)
     column = tl.program_id(0)
-    for row in range(tl.program_id(1), ROWS, GROUPS):
+    # Keep adjacent verification queries together. Striding across queries
+    # can assign every high-miss first token to the same group.
+    for offset in range(ROWS // GROUPS):
+        row = tl.program_id(1) * (ROWS // GROUPS) + offset
         limit = tl.minimum(TOP_K, tl.maximum(tl.load(counts + row), 0))
-        for col in range(column, limit, COLUMNS):
+        first = column
+        if SPLIT:
+            # Use the current query's compact length on every graph replay.
+            split = limit - limit // _PROLOG_DIVISOR
+            if TAIL:
+                first = column + split
+            else:
+                limit = split
+        for col in range(first, limit, COLUMNS):
             index = row * TOP_K + col
             src = tl.load(source + index)
             dst = tl.load(destination + index)
@@ -152,11 +168,17 @@ def gather_compact_c8_rows(
     destination: torch.Tensor,
     counts: torch.Tensor,
     host_rows: int,
+    *,
+    tail: bool | None = None,
 ) -> None:
-    """Refill packed C8 rows in place from a registered Host address and a compact miss plan."""
+    """Refill all rows (None), the first three quarters (False) or the last quarter (True)."""
     rows, topk = source.shape
     blocks, block_size, row_bytes = hot.shape
-    _gather_compact_groups[(_C8_COLUMNS, _C8_GROUPS)](
+    if rows in _C8_SPLIT_ROWS:
+        columns, groups = _C8_SPLIT_COLUMNS, _C8_SPLIT_GROUPS
+    else:
+        columns, groups = _C8_SINGLE_GROUP_COLUMNS, 1
+    _gather_compact_groups[(columns, groups)](
         host_address,
         hot,
         source,
@@ -169,9 +191,11 @@ def gather_compact_c8_rows(
         HOT_STRIDE_BYTES=hot.stride(0),
         TOP_K=topk,
         ROWS=rows,
-        GROUPS=_C8_GROUPS,
-        COLUMNS=_C8_COLUMNS,
+        GROUPS=groups,
+        COLUMNS=columns,
         TILE_BYTES=triton.next_power_of_2(row_bytes),
+        SPLIT=tail is not None,
+        TAIL=tail is True,
         multibuffer=False,
     )
 

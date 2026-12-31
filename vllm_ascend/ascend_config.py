@@ -839,7 +839,7 @@ class AscendConfig:
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
-    hisparse_prefetch_trigger: Literal["group", "megamoe", "oproj", "prolog"] = "group"
+    hisparse_prefetch_trigger: Literal["group", "megamoe", "oproj", "prolog", "oproj_prolog"] = "group"
     enable_force_eplb: bool = False
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
     enable_pcp_o_proj_weight_sharding: bool = True

@@ -67,11 +67,21 @@ request tensors or outputs.
 
 On Ascend 950, `gather_compact_c8_rows` handles compact plans with 4, 8, 16 or
 32 queries, 2048 entries per query and 656 bytes per KV row when both `state`
-and `attention` are absent. One group of 128 programs iterates over the queries.
-Each program copies every 128th valid entry from the mapped Host buffer into
-`hot` in place, preserving the padding between blocks. The wrapper takes
+and `attention` are absent. Four queries use one group of 128 programs.
+For 8, 16 or 32 queries, two groups of 32 programs each process a contiguous
+half of the queries. Within a group, each program copies entries at a stride
+equal to the group width from the mapped Host buffer into `hot` in place.
+Padding between blocks is preserved. The wrapper takes
 `host_address`, a byte view of `hot`, `source`, `destination`, `counts` and the
 Host row capacity. Other layouts use the general kernel.
+
+With `hisparse_prefetch_trigger=oproj_prolog`, each follower uses two launches
+on the same copy stream. The optional keyword `tail` selects the full plan
+(`None`), the prefix (`False`) or the suffix (`True`). For a query with
+`n = clamp(counts[row], 0, topk)`, the two ranges are `[0, n - n // 4)`
+and `[n - n // 4, n)`. The kernel reads the current counts on every replay.
+Only the mode specializes the kernel. The layer becomes ready after the
+second launch, even if a query has fewer than four misses and its tail is empty.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |

@@ -293,10 +293,21 @@ class HiSparseNPUOps:
             self.attention_capacity,
         )
 
+    @staticmethod
+    def supports_split_gather(hot_cache: torch.Tensor, source: torch.Tensor) -> bool:
+        return (
+            hot_cache.size(2) * hot_cache.element_size() == _C8_ROW_BYTES
+            and source.shape[1] == _C8_TOP_K
+            and source.shape[0] in _C8_GROUPED_ROWS
+            and is_950()
+        )
+
     def hisparse_gather_compact(
-        self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
+        self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, *, tail: bool | None = None
     ) -> None:
-        self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
+        self._gather(
+            host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0, tail=tail
+        )
 
     def hisparse_gather_plan(
         self,
@@ -322,7 +333,7 @@ class HiSparseNPUOps:
         )
 
     def _gather(
-        self, host_cache, hot_cache, source, destination, counts, mask, state, attention, attention_block
+        self, host_cache, hot_cache, source, destination, counts, mask, state, attention, attention_block, *, tail=None
     ) -> None:
         row_bytes, block_size, hot_rows, hot_stride = _cache_layout(host_cache, hot_cache)
         device = hot_cache.device
@@ -345,17 +356,9 @@ class HiSparseNPUOps:
                 raise ValueError("HiSparse attention block stride must cover a physical block")
         if rows == 0 or topk == 0:
             return
-        # A single column group can process several compact query plans
+        # Each column group can process several compact query plans
         # without launching a separate set of AIV programs for every row.
-        if (
-            counts is not None
-            and state is None
-            and attention is None
-            and row_bytes == _C8_ROW_BYTES
-            and topk == _C8_TOP_K
-            and rows in _C8_GROUPED_ROWS
-            and is_950()
-        ):
+        if counts is not None and state is None and attention is None and self.supports_split_gather(hot_cache, source):
             return gather_compact_c8_rows(
                 self.host_mapping.address_of(host_cache),
                 hot_cache.view(torch.uint8),
@@ -363,7 +366,10 @@ class HiSparseNPUOps:
                 destination,
                 counts,
                 host_cache.size(0),
+                tail=tail,
             )
+        if tail is not None:
+            raise ValueError("Partial HiSparse gathers require a grouped C8 compact plan")
         # Prefill staging sizes vary with context length. Pass those dimensions
         # as runtime scalars while using constexpr geometry for the other paths.
         is_prefill = counts is None and state is None and attention is None

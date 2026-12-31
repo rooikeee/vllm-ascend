@@ -9,7 +9,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -101,6 +101,63 @@ def test_hisparse_next_layer_prefetch_order(trigger):
 
 
 @pytest.mark.skipif(not vllm_version_is("0.35.0"), reason="requires Core 0.35 swap_in")
+@pytest.mark.parametrize("case", ["split", "unsupported", "skipped", "stale", "other_target"])
+def test_hisparse_split_prefetch(case, monkeypatch):
+    stream = MagicMock()
+    compute = object()
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute)
+    ops = Mock()
+    ops.supports_split_gather.return_value = case != "unsupported"
+    shared = NS(
+        swap_host_physical_rows=list(range(8)), swap_device_physical_rows=list(range(8, 16)), swap_counts=[5] * 8
+    )
+    runtime = NS(
+        is_group_leader=False,
+        _swap_step=1,
+        _swap_staged=False,
+        _stage_this_layer=Mock(),
+        _layer_ready_event=Mock(),
+        host_cache=object(),
+        hot=NS(cache=object()),
+        cache_ops=ops,
+        index_group=NS(shared_topk=shared, copy_stream=stream),
+    )
+    target = NS(runtime=runtime, prefetch_decode_group=True, draft_layer=False)
+    leader = NS(runtime=NS(_swap_step=2), index_group_caches=[None, target], draft_layer=False)
+    with override_forward_context(NS()):
+        prefetch.plan_next_layer(leader, 0, 4, "oproj_prolog")
+        if case != "skipped":
+            prefetch.submit_pending("oproj")
+            prefetch.submit_pending("oproj")
+            prefetch.submit_pending("megamoe")
+        runtime._layer_ready_event.record.assert_not_called()
+        assert not runtime._swap_staged
+        if case == "stale":
+            runtime._swap_step += 1
+        if case == "other_target":
+            prefetch.begin_layer(NS(runtime=NS(is_group_leader=False)), "oproj_prolog")
+        prefetch.begin_layer(target, "oproj_prolog")
+        prefetch.begin_layer(target, "oproj_prolog")
+
+    if case == "unsupported":
+        runtime._stage_this_layer.assert_called_once_with(slice(4, 8))
+    else:
+        runtime._stage_this_layer.assert_not_called()
+    calls = ops.hisparse_gather_compact.call_args_list
+    expected = {"split": [False, True], "stale": [False], "other_target": [False]}
+    assert [call.kwargs["tail"] for call in calls] == expected.get(case, [])
+    for call in calls:
+        assert call.args[2:] == ([4, 5, 6, 7], [12, 13, 14, 15], [5] * 4)
+    assert runtime._swap_staged == (case == "split")
+    if case == "split":
+        runtime._layer_ready_event.record.assert_called_once_with(stream)
+        assert stream.wait_stream.call_count == 2
+        stream.wait_stream.assert_called_with(compute)
+    else:
+        runtime._layer_ready_event.record.assert_not_called()
+
+
+@pytest.mark.skipif(not vllm_version_is("0.35.0"), reason="requires Core 0.35 swap_in")
 @pytest.mark.parametrize("eligible,draft", [(False, False), (True, True), (True, False)])
 def test_hisparse_prefetch_skipped_trigger_and_ineligible_batches(eligible, draft):
     leader = NS(runtime=NS(is_group_leader=True, _swap_step=1), prefetch_decode_group=eligible, draft_layer=draft)
@@ -116,6 +173,63 @@ def test_hisparse_prefetch_skipped_trigger_and_ineligible_batches(eligible, draf
         prefetch.begin_layer(target, "megamoe")
         prefetch.submit_pending("megamoe")
         runtime._stage_this_layer.assert_not_called()
+
+
+@pytest.mark.skipif(not vllm_version_is("0.35.0"), reason="requires Core 0.35 swap_in")
+@pytest.mark.parametrize("case", ["leader", "split", "follower", "draft", "group", "eager", "pcp", "staged", "bulk"])
+def test_hisparse_oproj_leader_swap(case):
+    # The second verification step must use its own rows, including graph padding.
+    rows, block = 4, 128
+    physical = torch.full((2 * rows, 1), -1, dtype=torch.int32)
+    runtime = hisparse_runtime.HiSparseRuntime.__new__(hisparse_runtime.HiSparseRuntime)
+    runtime._reset_binding_state()
+    runtime._swap_step = 1
+    runtime._swap_staged = case == "staged"
+    runtime.is_group_leader = case != "follower"
+    runtime.index_group = NS(shared_topk=NS(physical_topk_indices=physical))
+    runtime.cache_ops = NS(attention_capacity=0, attention_lengths=(torch.arange(rows + 1), None))
+    cache = hisparse_runtime.HiSparseCacheHandle(runtime)
+    cache.source_block_table = torch.zeros((1, 1), dtype=torch.int32)
+    cache.draft_layer = case == "draft"
+    if case == "bulk":
+        cache.prefetch_decode_group = True
+        cache.index_group_caches.append(NS(prefetch_decode_group=False))
+    cache.swap_in = Mock(return_value=physical[:rows])
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.hisparse_cache = cache
+    impl.index_group = NS(set_logical_topk_ready=Mock(), physical_kv_cache=Mock())
+    impl.index_group_index = int(case == "follower")
+    impl._prefetch_trigger = {"group": "group", "split": "oproj_prolog"}.get(case, "oproj")
+    impl.pcp_enabled = case == "pcp"
+    impl.enable_sparse_sfa_c8 = True
+    impl._attention_physical = lambda q, rope, kv, indices, **kwargs: indices
+    metadata = NS(
+        req_id_per_token=torch.zeros(rows, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, rows - 1], dtype=torch.int32),
+        num_decode_tokens=rows,
+        num_prefills=0,
+        block_size=block,
+        hisparse_for_capture=case != "eager",
+    )
+    logical = torch.arange(rows, dtype=torch.int32).view(rows, 1)
+
+    def resolve(*, shared_rows, num_valid_rows, topk_indices, **kwargs):
+        physical[shared_rows][: num_valid_rows[0]].copy_(topk_indices[: num_valid_rows[0]])
+
+    runtime._resolve_residency = Mock(side_effect=resolve)
+    runtime._swap_rows = Mock()
+    result = impl._execute_sparse_flash_attention_process(logical, None, None, logical, metadata, None, None)
+    if case in ("leader", "split"):
+        assert result.tolist() == [[0], [1], [2], [-1]]
+        assert runtime._swap_step == 2 and not runtime._swap_staged
+        runtime._swap_rows.assert_called_once_with(slice(rows, 2 * rows))
+        impl.index_group.set_logical_topk_ready.assert_not_called()
+        cache.swap_in.assert_not_called()
+    else:
+        impl.index_group.set_logical_topk_ready.assert_called_once_with(impl.index_group_index)
+        cache.swap_in.assert_called_once()
+        runtime._resolve_residency.assert_not_called()
+        runtime._swap_rows.assert_not_called()
 
 
 @pytest.fixture(params=[False, True], ids=["standalone", "profiled"])

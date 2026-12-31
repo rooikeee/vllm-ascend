@@ -339,7 +339,7 @@ class TestAscendConfig(TestBase):
     def test_hisparse_prefetch_trigger(self):
         options = {"sparse_kv_offload_config": SimpleNamespace(enabled=False)}
         self.assertEqual(AscendConfig(**options).hisparse_prefetch_trigger, "group")
-        for trigger in ("group", "megamoe", "oproj", "prolog"):
+        for trigger in ("group", "megamoe", "oproj", "prolog", "oproj_prolog"):
             config = AscendConfig(**options, hisparse_prefetch_trigger=trigger)
             self.assertEqual(config.hisparse_prefetch_trigger, trigger)
         with self.assertRaisesRegex(ValueError, "hisparse_prefetch_trigger"):

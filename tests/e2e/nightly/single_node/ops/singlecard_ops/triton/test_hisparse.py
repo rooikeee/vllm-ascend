@@ -69,7 +69,7 @@ def test_c8_bytes_reuse_existing_scatter_with_padding_and_page_gaps(capture):
             graph.reset()
 
 
-@pytest.mark.parametrize("trigger", ["megamoe", "oproj", "prolog", "missed"])
+@pytest.mark.parametrize("trigger", ["megamoe", "oproj", "prolog", "missed", "oproj_prolog", "missed_oproj"])
 @pytest.mark.skipif(not vllm_version_is("0.35.0"), reason="requires Core 0.35 swap_in")
 @requires_950
 def test_next_layer_gather_graph_replay(trigger):
@@ -80,8 +80,10 @@ def test_next_layer_gather_graph_replay(trigger):
     host.copy_(torch.arange(block, dtype=torch.uint8)[:, None].expand_as(host))
     hot = torch.zeros((1, block, width), dtype=torch.uint8, device="npu")
     source = torch.zeros((rows, topk), dtype=torch.int32, device="npu")
-    destination = torch.arange(rows, dtype=torch.int32, device="npu")[:, None].expand_as(source).contiguous()
-    counts = torch.ones(rows, dtype=torch.int32, device="npu")
+    per_query = 8
+    destination = torch.arange(rows * topk, dtype=torch.int32).view(rows, topk)
+    destination = (destination % topk + torch.arange(rows)[:, None].int() * per_query).npu()
+    counts = torch.full((rows,), per_query, dtype=torch.int32, device="npu")
     shared = SimpleNamespace(
         physical_topk_indices=destination,
         swap_host_physical_rows=source,
@@ -101,8 +103,8 @@ def test_next_layer_gather_graph_replay(trigger):
     follower = HiSparseCacheHandle(runtime)
     leader.index_group_caches = follower.index_group_caches = [leader, follower]
     follower.prefetch_decode_group = True
-    observed = torch.empty_like(hot[0, :rows])
-    mode = "megamoe" if trigger == "missed" else trigger
+    observed = torch.empty_like(hot[0, : rows * per_query])
+    mode = {"missed": "megamoe", "missed_oproj": "oproj_prolog"}.get(trigger, trigger)
 
     def forward():
         with override_forward_context(SimpleNamespace()):
@@ -112,10 +114,15 @@ def test_next_layer_gather_graph_replay(trigger):
             prefetch.plan_next_layer(leader, 0, rows, mode)
             if trigger in ("oproj", "megamoe"):
                 prefetch.submit_pending(trigger)
+            elif trigger == "oproj_prolog":
+                prefetch.submit_pending("oproj")
+                prefetch.submit_pending("oproj")
+                prefetch.submit_pending("megamoe")
+                assert not runtime._swap_staged
             prefetch.begin_layer(follower, mode)
-            assert runtime._swap_staged == (trigger != "missed")
+            assert runtime._swap_staged == (mode == trigger)
             follower.swap_in(counts, destination, source, block_size=block, num_valid_rows=counts[:1])
-            observed.copy_(hot[0, :rows])
+            observed.copy_(hot[0, : rows * per_query])
 
     graph = None
     try:
@@ -128,7 +135,7 @@ def test_next_layer_gather_graph_replay(trigger):
             source.fill_(value)
             hot.zero_()
             graph.replay()
-            torch.testing.assert_close(observed.cpu(), host[value].expand(rows, width), rtol=0, atol=0)
+            torch.testing.assert_close(observed.cpu(), host[value].expand(rows * per_query, width), rtol=0, atol=0)
     finally:
         torch.npu.synchronize()
         if graph is not None:
@@ -137,12 +144,13 @@ def test_next_layer_gather_graph_replay(trigger):
 
 
 @pytest.mark.parametrize(
-    "rows,topk,row_bytes",
-    [(1, 17, 656), (3, 2048, 656), (4, 2048, 656), (8, 2048, 656), (16, 2048, 656), (32, 2048, 656), (16, 2048, 1152)],
+    "rows,topk,row_bytes,tail",
+    [(1, 17, 656, None), (3, 2048, 656, None), (16, 2048, 1152, None)]
+    + [(rows, 2048, 656, tail) for rows in (4, 8, 16, 32) for tail in (None, False, True)],
 )
 @pytest.mark.parametrize("capture", [False, True])
 @requires_950
-def test_compact_refill_tiles_current_counts_and_preserves_page_gaps(rows, topk, row_bytes, capture):
+def test_compact_refill_tiles_current_counts_and_preserves_page_gaps(rows, topk, row_bytes, tail, capture):
     block = 128
     blocks = (rows * topk + block - 1) // block + 1
     host = allocate_mapped_host((blocks * block, row_bytes), torch.uint8)
@@ -162,7 +170,7 @@ def test_compact_refill_tiles_current_counts_and_preserves_page_gaps(rows, topk,
     counts = torch.zeros(rows, dtype=torch.int32, device="npu")
 
     def forward():
-        ops.hisparse_gather_compact(host, hot, source, destination, counts)
+        ops.hisparse_gather_compact(host, hot, source, destination, counts, tail=tail)
 
     graph = None
     try:
@@ -172,11 +180,15 @@ def test_compact_refill_tiles_current_counts_and_preserves_page_gaps(rows, topk,
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph):
                 forward()
-        # Cover invalid indices, the 128-column tile boundary, and reset to empty.
-        test_counts = (0, 1, 7, topk, 0) if topk < 128 else (0, 1, 7, 127, 128, 129, topk, 0)
+        # Cover both column widths and replay an empty plan after a full one.
+        test_counts = (0, 1, 7, topk, 0) if topk < 128 else (0, 1, 3, 4, 5, 7, 31, 32, 33, 127, 128, 129, topk, 0)
         for count in test_counts:
             backing.fill_(203)
             current = torch.full((rows,), count, dtype=torch.int32)
+            if rows >= 8 and count == 33:
+                # Only the first query of each four-token verification needs KV.
+                current.zero_()
+                current[::4] = count
             if rows > 1:
                 current[1] = -3
             if rows > 2 and count == topk:
@@ -192,10 +204,13 @@ def test_compact_refill_tiles_current_counts_and_preserves_page_gaps(rows, topk,
             expected = torch.full(backing.shape, 203, dtype=torch.uint8)
             for row in range(rows):
                 length = min(topk, max(0, int(current[row])))
-                src = original_source[row, :length].long()
-                dst = original_destination[row, :length].long()
+                split = (3 * length + 3) // 4
+                start = split if tail else 0
+                end = split if tail is False else length
+                src = original_source[row, start:end].long()
+                dst = original_destination[row, start:end].long()
                 valid = (src >= 0) & (dst >= 0) & (dst < blocks * block)
-                payload = torch.zeros((length, row_bytes), dtype=torch.uint8)
+                payload = torch.zeros((end - start, row_bytes), dtype=torch.uint8)
                 from_host = valid & (src < host.shape[0])
                 payload[from_host] = host[src[from_host]]
                 expected[dst[valid] // block, 1, dst[valid] % block] = payload[valid]

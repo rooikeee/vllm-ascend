@@ -453,7 +453,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
     def _v_up_proj(self, x):
         output = super()._v_up_proj(x)
-        if self._prefetch_trigger == "oproj":
+        if self._prefetch_trigger in ("oproj", "oproj_prolog"):
             prefetch.submit_pending("oproj")
         return output
 
@@ -745,6 +745,31 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         return output
 
+    def _swap_in_leader(
+        self,
+        req_id_per_token: torch.Tensor,
+        *,
+        block_table: torch.Tensor,
+        logical_topk_indices: torch.Tensor,
+        block_size: int,
+        num_valid_rows: torch.Tensor,
+    ) -> torch.Tensor:
+        """Resolve and gather the leader on the stream that consumes its KV immediately."""
+        cache = self.hisparse_cache
+        runtime = cache.runtime
+        shared_rows = runtime._step_rows(logical_topk_indices.shape[0])
+        runtime._resolve_residency(
+            resident=cache,
+            req_id_per_token=req_id_per_token,
+            block_table=block_table,
+            topk_indices=logical_topk_indices,
+            block_size=block_size,
+            num_valid_rows=num_valid_rows,
+            shared_rows=shared_rows,
+        )
+        runtime._swap_rows(shared_rows)
+        return runtime.index_group.shared_topk.physical_topk_indices[shared_rows]
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -765,13 +790,28 @@ class AscendHiSparseImpl(AscendSFAImpl):
             logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
         # Decode's resolver already masks graph padding from this same device
         # scalar. Keep that validation at the producer of physical indices.
-        self.index_group.set_logical_topk_ready(self.index_group_index)
         outputs = []
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
+        # The leader would immediately wait for the copy stream. Followers
+        # already wait for this stream when O-proj submits their gathers.
+        inline_leader = (
+            self._prefetch_trigger in ("oproj", "oproj_prolog")
+            and self.index_group_index == 0
+            and self.enable_sparse_sfa_c8
+            and not self.pcp_enabled
+            and metadata.hisparse_for_capture
+            and num_decode > 0
+            and not metadata.num_prefills
+            and not cache.draft_layer
+            and not cache.runtime._swap_staged
+            and (not cache.prefetch_decode_group or len(cache.index_group_caches) == 1)
+        )
+        if not inline_leader:
+            self.index_group.set_logical_topk_ready(self.index_group_index)
         if num_decode:
             if vllm_version_is("0.35.0"):
-                resolve_residency = cache.swap_in
+                resolve_residency = self._swap_in_leader if inline_leader else cache.swap_in
                 host_block_table = cache.source_block_table
             else:
                 resolve_residency = cache.resolve_residency
